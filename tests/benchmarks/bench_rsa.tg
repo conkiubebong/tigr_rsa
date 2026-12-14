@@ -1,0 +1,47 @@
+# Time of one RSA verification per modulus size, with keys and signatures from
+# tests/vectors/wycheproof.tsv (first valid PKCS#1 v1.5 case of each size). Run from the repository root:
+#   daomai build tests/benchmarks/bench_rsa.tg --path . --path ../tigr-asn1 --path ../tigr-sha256 --release -o bench.exe
+import fs
+import time
+from rsa import verify_pkcs1v15_message, parse_public_key
+
+def nibble(o: int) -> int:
+    if o <= 57:
+        return o - 48
+    return o - 87
+
+def unhex(s: str) -> list[int]:
+    out: list[int] = []
+    i = 0
+    while i + 1 < len(s):
+        out.append(nibble(ord(s[i])) * 16 + nibble(ord(s[i + 1])))
+        i = i + 2
+    return out
+
+def main() -> None:
+    key: list[int] = []
+    done: list[int] = []
+    for text in fs.read_text("tests/vectors/wycheproof.tsv").split("\n"):
+        f = text.replace("\r", "").split("\t")
+        if f[0] == "key":
+            key = unhex(f[1])
+        elif f[0] == "v15" and f[4] == "1":
+            bits = parse_public_key(key).bits
+            if bits in done:
+                continue
+            done.append(bits)
+            msg = unhex(f[2])
+            sig = unhex(f[3])
+            good = 0
+            start = time.monotonic()
+            for i in range(50):
+                if verify_pkcs1v15_message(key, f[1], msg, sig):
+                    good = good + 1
+            ms = (time.monotonic() - start) / 50.0 * 1000.0
+            e = parse_public_key(key).e
+            v = 0
+            for b in e:
+                v = v * 256 + b
+            print("rsa " + str(bits) + " e=" + str(v) + ": " + str(ms) + " ms (" + str(good) + "/50 ok)")
+
+main()

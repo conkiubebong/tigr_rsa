@@ -1,0 +1,12 @@
+{
+  "name": "tigr_rsa",
+  "description": "RSA signature verification (PKCS#1 v1.5 and PSS, 2048-4096 bit) for Tigr. Not audited.",
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "rsa"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
+}

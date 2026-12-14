@@ -1,0 +1,238 @@
+# Arithmetic modulo an odd number of any size (Montgomery form, 30-bit limbs,
+# least significant limb first), for signature VERIFICATION.
+#
+# NOT constant time: it branches on the values. Use it only on public data.
+# Never use it with a private key, a nonce or any other secret.
+#
+#   from rsa.bignum import BigMont, limbs_from_bytes_be, limbs_to_bytes_be
+#
+# Every number passed to a BigMont method is a list of exactly `k` limbs with a
+# value below the modulus.
+
+LIMB_BITS: int = 30
+LIMB_MASK: int = 0x3FFFFFFF
+
+def limbs_from_bytes_be(data: list[int], k: int) -> list[int]:
+    # The big-endian number `data` as k limbs. ValueError when it does not fit.
+    out: list[int] = [0] * k
+    acc = 0
+    bits = 0
+    li = 0
+    i = len(data) - 1
+    while i >= 0:
+        acc = acc | (data[i] << bits)
+        bits = bits + 8
+        if bits >= 30:
+            if li < k:
+                out[li] = acc & 0x3FFFFFFF
+            elif (acc & 0x3FFFFFFF) != 0:
+                raise ValueError("bignum: number too large")
+            li = li + 1
+            acc = acc >> 30
+            bits = bits - 30
+        i = i - 1
+    if acc != 0:
+        if li >= k:
+            raise ValueError("bignum: number too large")
+        out[li] = acc
+    return out
+
+def limbs_to_bytes_be(a: list[int], nbytes: int) -> list[int]:
+    # The low nbytes of a, big-endian.
+    out: list[int] = [0] * nbytes
+    acc = 0
+    bits = 0
+    li = 0
+    n = len(a)
+    i = nbytes - 1
+    while i >= 0:
+        if bits < 8 and li < n:
+            acc = acc | (a[li] << bits)
+            bits = bits + 30
+            li = li + 1
+        out[i] = acc & 255
+        acc = acc >> 8
+        bits = bits - 8
+        i = i - 1
+    return out
+
+def limbs_cmp(a: list[int], b: list[int]) -> int:
+    # -1, 0 or 1. Both lists have the same length.
+    i = len(a) - 1
+    while i >= 0:
+        if a[i] > b[i]:
+            return 1
+        if a[i] < b[i]:
+            return -1
+        i = i - 1
+    return 0
+
+def limbs_is_zero(a: list[int]) -> bool:
+    for v in a:
+        if v != 0:
+            return False
+    return True
+
+class BigMont:
+    k: int
+    n: list[int]
+    ninv: int
+    r2: list[int]
+    one: list[int]
+
+    def __init__(self, modulus: list[int]) -> None:
+        # `modulus` is big-endian bytes without leading zero; odd and above 1.
+        if len(modulus) == 0 or modulus[0] == 0 or (modulus[len(modulus) - 1] & 1) == 0:
+            raise ValueError("bignum: modulus must be odd, without leading zero")
+        top = modulus[0]
+        nbits = (len(modulus) - 1) * 8
+        while top > 0:
+            top = top >> 1
+            nbits = nbits + 1
+        if nbits < 2:
+            raise ValueError("bignum: modulus too small")
+        k = (nbits + 29) // 30
+        self.k = k
+        self.n = limbs_from_bytes_be(modulus, k)
+        # -n^-1 mod 2^30 by Newton iteration
+        m0 = self.n[0]
+        inv = m0
+        i = 0
+        while i < 6:
+            inv = (inv * (2 - ((m0 * inv) & 0x3FFFFFFF))) & 0x3FFFFFFF
+            i = i + 1
+        self.ninv = (0 - inv) & 0x3FFFFFFF
+        # R mod n (R = 2^(30k)) by doubling 2^(nbits-1), which is below n.
+        x: list[int] = [0] * k
+        x[(nbits - 1) // 30] = 1 << ((nbits - 1) % 30)
+        d = 30 * k - (nbits - 1)
+        while d > 0:
+            x = self.add(x, x)
+            d = d - 1
+        self.one = x
+        # R^2 mod n is the Montgomery form of 2^(30k): square-and-double over
+        # the bits of 30k, starting from the Montgomery form of 2.
+        e = 30 * k
+        bit = 0
+        while (e >> (bit + 1)) != 0:
+            bit = bit + 1
+        y = self.add(x, x)
+        bit = bit - 1
+        while bit >= 0:
+            y = self.mul(y, y)
+            if ((e >> bit) & 1) == 1:
+                y = self.add(y, y)
+            bit = bit - 1
+        self.r2 = y
+
+    def _small_one(self) -> list[int]:
+        u: list[int] = [0] * self.k
+        u[0] = 1
+        return u
+
+    def _sub_n(self, a: list[int]) -> list[int]:
+        # a - n modulo 2^(30k)
+        k = self.k
+        nn = self.n
+        out: list[int] = [0] * k
+        borrow = 0
+        i = 0
+        while i < k:
+            v = a[i] - nn[i] - borrow
+            borrow = (v >> 63) & 1
+            out[i] = v & 0x3FFFFFFF
+            i = i + 1
+        return out
+
+    def add(self, a: list[int], b: list[int]) -> list[int]:
+        k = self.k
+        s: list[int] = [0] * k
+        c = 0
+        i = 0
+        while i < k:
+            v = a[i] + b[i] + c
+            s[i] = v & 0x3FFFFFFF
+            c = v >> 30
+            i = i + 1
+        if c != 0 or limbs_cmp(s, self.n) >= 0:
+            return self._sub_n(s)
+        return s
+
+    def sub(self, a: list[int], b: list[int]) -> list[int]:
+        k = self.k
+        out: list[int] = [0] * k
+        borrow = 0
+        i = 0
+        while i < k:
+            v = a[i] - b[i] - borrow
+            borrow = (v >> 63) & 1
+            out[i] = v & 0x3FFFFFFF
+            i = i + 1
+        if borrow != 0:
+            nn = self.n
+            c = 0
+            i = 0
+            while i < k:
+                v = out[i] + nn[i] + c
+                out[i] = v & 0x3FFFFFFF
+                c = v >> 30
+                i = i + 1
+        return out
+
+    def mul(self, a: list[int], b: list[int]) -> list[int]:
+        # a * b / R mod n. A limb product is below 2^60, so no sum overflows.
+        k = self.k
+        nn = self.n
+        ninv = self.ninv
+        t: list[int] = [0] * (k + 2)
+        i = 0
+        while i < k:
+            ai = a[i]
+            c = 0
+            j = 0
+            while j < k:
+                v = t[j] + ai * b[j] + c
+                t[j] = v & 0x3FFFFFFF
+                c = v >> 30
+                j = j + 1
+            v = t[k] + c
+            t[k] = v & 0x3FFFFFFF
+            t[k + 1] = v >> 30
+            m = (t[0] * ninv) & 0x3FFFFFFF
+            c = (t[0] + m * nn[0]) >> 30
+            j = 1
+            while j < k:
+                v = t[j] + m * nn[j] + c
+                t[j - 1] = v & 0x3FFFFFFF
+                c = v >> 30
+                j = j + 1
+            v = t[k] + c
+            t[k - 1] = v & 0x3FFFFFFF
+            t[k] = t[k + 1] + (v >> 30)
+            i = i + 1
+        r: list[int] = t[0:k]
+        if t[k] != 0 or limbs_cmp(r, nn) >= 0:
+            return self._sub_n(r)
+        return r
+
+    def to_mont(self, a: list[int]) -> list[int]:
+        return self.mul(a, self.r2)
+
+    def from_mont(self, a: list[int]) -> list[int]:
+        return self.mul(a, self._small_one())
+
+    def pow(self, a: list[int], exponent: list[int]) -> list[int]:
+        # a^exponent for a in Montgomery form (so is the result); the exponent
+        # is big-endian bytes.
+        r = self.one
+        started = False
+        for byte in exponent:
+            bit = 7
+            while bit >= 0:
+                if started:
+                    r = self.mul(r, r)
+                if ((byte >> bit) & 1) == 1:
+                    r = self.mul(r, a)
+                    started = True
+                bit = bit - 1
+        return r

@@ -1,0 +1,218 @@
+# RSA signature VERIFICATION (RFC 8017): PKCS#1 v1.5 and PSS with SHA-256,
+# SHA-384 or SHA-512, public moduli of 2048 to 4096 bits. No signing, no
+# encryption, no private keys. Not audited.
+#
+#   from rsa import verify_pkcs1v15, verify_pss
+#   ok = verify_pkcs1v15(public_der, "sha256", digest, signature)
+#   ok = verify_pss(public_der, "sha256", digest, signature, 32)
+#
+# `public_der` is the DER RSAPublicKey SEQUENCE { modulus, publicExponent }:
+# the content of the subjectPublicKey BIT STRING of a certificate
+# (x509 Certificate.public_key). Every value is a list[int] of bytes.
+#
+# The verify functions return False for any bad key, digest or signature. A
+# hash name other than "sha256", "sha384" or "sha512" raises ValueError.
+
+from rsa.bignum import BigMont, limbs_from_bytes_be, limbs_to_bytes_be, limbs_cmp
+from asn1 import Asn1Error, parse, children, decode_integer_unsigned, TAG_SEQUENCE, TAG_INTEGER
+from sha2 import new_hasher
+from subtle import ct_eq_bytes
+
+MIN_MODULUS_BITS: int = 2048
+MAX_MODULUS_BITS: int = 4096
+
+class RsaPublicKey:
+    n: list[int]        # modulus, big-endian, no leading zero
+    e: list[int]        # public exponent, big-endian, 1 to 4 bytes
+    bits: int           # bit length of the modulus
+
+    def __init__(self, n: list[int], e: list[int], bits: int) -> None:
+        self.n = n
+        self.e = e
+        self.bits = bits
+
+def _is_bytes(data: list[int]) -> bool:
+    for b in data:
+        if b < 0 or b > 255:
+            return False
+    return True
+
+def _bit_length(data: list[int]) -> int:
+    # data has no leading zero byte
+    top = data[0]
+    bits = (len(data) - 1) * 8
+    while top > 0:
+        top = top >> 1
+        bits = bits + 1
+    return bits
+
+def parse_public_key(der: list[int]) -> RsaPublicKey:
+    # Strict DER RSAPublicKey within the accepted limits: modulus odd and of
+    # 2048..4096 bits, exponent odd and in 3 .. 2^32-1. ValueError otherwise.
+    if len(der) > 1100 or not _is_bytes(der):
+        raise ValueError("rsa: invalid public key")
+    n: list[int] = []
+    e: list[int] = []
+    try:
+        top = parse(der)
+        if top.tag != TAG_SEQUENCE:
+            raise ValueError("rsa: invalid public key")
+        items = children(der, top)
+        if len(items) != 2 or items[0].tag != TAG_INTEGER or items[1].tag != TAG_INTEGER:
+            raise ValueError("rsa: invalid public key")
+        n = decode_integer_unsigned(der, items[0])
+        e = decode_integer_unsigned(der, items[1])
+    except Asn1Error as err:
+        raise ValueError("rsa: invalid public key")
+    if n[0] == 0:
+        raise ValueError("rsa: invalid modulus")
+    bits = _bit_length(n)
+    if bits < MIN_MODULUS_BITS or bits > MAX_MODULUS_BITS:
+        raise ValueError("rsa: unsupported modulus size")
+    if (n[len(n) - 1] & 1) == 0:
+        raise ValueError("rsa: even modulus")
+    if len(e) > 4 or (e[len(e) - 1] & 1) == 0 or (len(e) == 1 and e[0] < 3):
+        raise ValueError("rsa: unsupported public exponent")
+    return RsaPublicKey(n, e, bits)
+
+def _hash_length(hash_name: str) -> int:
+    if hash_name == "sha256":
+        return 32
+    if hash_name == "sha384":
+        return 48
+    if hash_name == "sha512":
+        return 64
+    raise ValueError("rsa: unsupported hash " + hash_name)
+
+def _hash(hash_name: str, data: list[int]) -> list[int]:
+    h = new_hasher(hash_name)
+    h.update(data)
+    return h.digest()
+
+def _public_op(public_der: list[int], sig: list[int]) -> list[list[int]]:
+    # [em, [modulus bits]] with em = sig^e mod n as len(n) bytes, or [] when
+    # the key or signature is not acceptable (wrong length, or sig >= n).
+    out: list[list[int]] = []
+    try:
+        key = parse_public_key(public_der)
+        size = len(key.n)
+        if len(sig) != size or not _is_bytes(sig):
+            return out
+        mont = BigMont(key.n)
+        s = limbs_from_bytes_be(sig, mont.k)
+        if limbs_cmp(s, mont.n) >= 0:
+            return out
+        m = mont.from_mont(mont.pow(mont.to_mont(s), key.e))
+        out.append(limbs_to_bytes_be(m, size))
+        out.append([key.bits])
+    except ValueError:
+        return []
+    return out
+
+def _digest_info_prefix(hash_name: str) -> list[int]:
+    # DER DigestInfo up to the digest (RFC 8017 9.2 note 1), with NULL parameters.
+    last = 1
+    total = 0x31
+    size = 32
+    if hash_name == "sha384":
+        last = 2
+        total = 0x41
+        size = 48
+    elif hash_name == "sha512":
+        last = 3
+        total = 0x51
+        size = 64
+    return [0x30, total, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, last, 0x05, 0x00, 0x04, size]
+
+def verify_pkcs1v15(public_der: list[int], hash_name: str, digest: list[int], sig: list[int]) -> bool:
+    # RSASSA-PKCS1-v1_5. The expected encoded message is rebuilt and compared
+    # as a whole; nothing in the received one is parsed.
+    hlen = _hash_length(hash_name)
+    if len(digest) != hlen or not _is_bytes(digest):
+        return False
+    res = _public_op(public_der, sig)
+    if len(res) == 0:
+        return False
+    em = res[0]
+    t = _digest_info_prefix(hash_name)
+    for b in digest:
+        t.append(b)
+    expected: list[int] = [0x00, 0x01]
+    pad = len(em) - len(t) - 3
+    i = 0
+    while i < pad:
+        expected.append(0xff)
+        i = i + 1
+    expected.append(0x00)
+    for b in t:
+        expected.append(b)
+    return ct_eq_bytes(em, expected)
+
+def _mgf1(hash_name: str, seed: list[int], length: int) -> list[int]:
+    out: list[int] = []
+    counter = 0
+    while len(out) < length:
+        h = new_hasher(hash_name)
+        h.update(seed)
+        h.update([(counter >> 24) & 255, (counter >> 16) & 255, (counter >> 8) & 255, counter & 255])
+        for b in h.digest():
+            out.append(b)
+        counter = counter + 1
+    return out[0:length]
+
+def verify_pss(public_der: list[int], hash_name: str, digest: list[int], sig: list[int], salt_len: int) -> bool:
+    # RSASSA-PSS with MGF1 over the same hash. `salt_len` is the exact salt
+    # length the signer must have used (TLS 1.3: the hash length).
+    hlen = _hash_length(hash_name)
+    if len(digest) != hlen or not _is_bytes(digest) or salt_len < 0 or salt_len > 512:
+        return False
+    res = _public_op(public_der, sig)
+    if len(res) == 0:
+        return False
+    full = res[0]
+    em_bits = res[1][0] - 1
+    em_len = (em_bits + 7) // 8
+    start = len(full) - em_len
+    if start == 1 and full[0] != 0:
+        return False
+    em = full[start:len(full)]
+    if em_len < hlen + salt_len + 2:
+        return False
+    if em[em_len - 1] != 0xbc:
+        return False
+    db_len = em_len - hlen - 1
+    top_mask = 0xff >> (8 * em_len - em_bits)
+    if (em[0] | top_mask) != top_mask:
+        return False
+    h = em[db_len:db_len + hlen]
+    mask = _mgf1(hash_name, h, db_len)
+    db: list[int] = [0] * db_len
+    i = 0
+    while i < db_len:
+        db[i] = em[i] ^ mask[i]
+        i = i + 1
+    db[0] = db[0] & top_mask
+    zeros = db_len - salt_len - 1
+    i = 0
+    while i < zeros:
+        if db[i] != 0:
+            return False
+        i = i + 1
+    if db[zeros] != 0x01:
+        return False
+    m: list[int] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for b in digest:
+        m.append(b)
+    i = zeros + 1
+    while i < db_len:
+        m.append(db[i])
+        i = i + 1
+    return ct_eq_bytes(_hash(hash_name, m), h)
+
+def verify_pkcs1v15_message(public_der: list[int], hash_name: str, message: list[int], sig: list[int]) -> bool:
+    _hash_length(hash_name)
+    return verify_pkcs1v15(public_der, hash_name, _hash(hash_name, message), sig)
+
+def verify_pss_message(public_der: list[int], hash_name: str, message: list[int], sig: list[int], salt_len: int) -> bool:
+    _hash_length(hash_name)
+    return verify_pss(public_der, hash_name, _hash(hash_name, message), sig, salt_len)

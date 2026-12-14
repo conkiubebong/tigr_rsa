@@ -1,0 +1,178 @@
+# RSA verification tests: NIST CAVP SigVer, Wycheproof, Go differential vectors
+# and hand-made invalid keys and signatures. Run tests/run_tests.ps1.
+import fs
+import sys
+import time
+from rsa import verify_pkcs1v15, verify_pss, verify_pkcs1v15_message, verify_pss_message, parse_public_key
+from asn1 import encode_sequence, encode_integer_unsigned
+
+PASSED: list[int] = [0]
+FAILED: list[int] = [0]
+
+def check(name: str, ok: bool) -> None:
+    if ok:
+        PASSED[0] = PASSED[0] + 1
+    else:
+        FAILED[0] = FAILED[0] + 1
+        print("FAIL " + name)
+
+def nibble(o: int) -> int:
+    if o >= 48 and o <= 57:
+        return o - 48
+    if o >= 97 and o <= 102:
+        return o - 87
+    if o >= 65 and o <= 70:
+        return o - 55
+    raise ValueError("bad hex digit")
+
+def unhex(s: str) -> list[int]:
+    if len(s) % 2 != 0:
+        raise ValueError("odd hex length")
+    out: list[int] = []
+    i = 0
+    while i + 1 < len(s):
+        out.append(nibble(ord(s[i])) * 16 + nibble(ord(s[i + 1])))
+        i = i + 2
+    return out
+
+def key_der(n: list[int], e: list[int]) -> list[int]:
+    i = 0
+    while i < len(e) - 1 and e[i] == 0:
+        i = i + 1
+    return encode_sequence([encode_integer_unsigned(n), encode_integer_unsigned(e[i:len(e)])])
+
+def run_file(path: str) -> None:
+    key: list[int] = []
+    count = 0
+    valid = 0
+    start = time.monotonic()
+    for raw in fs.read_text(path).split("\n"):
+        line = raw.replace("\r", "")
+        if len(line) == 0:
+            continue
+        f = line.split("\t")
+        if f[0] == "key":
+            key = unhex(f[1])
+        elif f[0] == "keyne":
+            key = key_der(unhex(f[1]), unhex(f[2]))
+        elif f[0] == "v15":
+            got = verify_pkcs1v15_message(key, f[1], unhex(f[2]), unhex(f[3]))
+            check(f[5], got == (f[4] == "1"))
+            count = count + 1
+            if f[4] == "1":
+                valid = valid + 1
+        elif f[0] == "pss":
+            got = verify_pss_message(key, f[1], unhex(f[3]), unhex(f[4]), int(f[2]))
+            check(f[6], got == (f[5] == "1"))
+            count = count + 1
+            if f[5] == "1":
+                valid = valid + 1
+        else:
+            check("unknown line kind " + f[0], False)
+    secs = time.monotonic() - start
+    print(path + ": " + str(count) + " cases (" + str(valid) + " valid, " + str(count - valid) + " invalid) in " + str(secs) + " s")
+    check("file not empty " + path, count > 0)
+
+def rejects_key(der: list[int]) -> bool:
+    try:
+        parse_public_key(der)
+    except ValueError:
+        return True
+    return False
+
+def number(nbytes: int, first: int, last: int) -> list[int]:
+    out: list[int] = [first]
+    i = 0
+    while i < nbytes - 2:
+        out.append(0x5a)
+        i = i + 1
+    out.append(last)
+    return out
+
+def add_bytes(a: list[int], b: list[int]) -> list[int]:
+    # a + b for equal-length big-endian numbers; [] on overflow
+    out = a[0:len(a)]
+    c = 0
+    i = len(a) - 1
+    while i >= 0:
+        v = a[i] + b[i] + c
+        out[i] = v & 255
+        c = v >> 8
+        i = i - 1
+    if c != 0:
+        return []
+    return out
+
+def edge_cases() -> None:
+    e: list[int] = [1, 0, 1]
+    n = number(256, 0xc1, 0x01)
+    check("2048-bit key parses", parse_public_key(key_der(n, e)).bits == 2048)
+    check("4096-bit key parses", parse_public_key(key_der(number(512, 0x80, 0x01), e)).bits == 4096)
+    check("2047-bit modulus", rejects_key(key_der(number(256, 0x41, 0x01), e)))
+    check("1024-bit modulus", rejects_key(key_der(number(128, 0xc1, 0x01), e)))
+    check("4097-bit modulus", rejects_key(key_der(number(513, 0x01, 0x01), e)))
+    check("even modulus", rejects_key(key_der(number(256, 0xc1, 0x02), e)))
+    check("e = 1", rejects_key(key_der(n, [1])))
+    check("e = 0", rejects_key(key_der(n, [0])))
+    check("e = 2", rejects_key(key_der(n, [2])))
+    check("even e", rejects_key(key_der(n, [1, 0, 0])))
+    check("e of 5 bytes", rejects_key(key_der(n, [1, 0, 0, 0, 1])))
+    good = key_der(n, e)
+    check("trailing byte in key", rejects_key(good + [0]))
+    check("truncated key", rejects_key(good[0:len(good) - 1]))
+    check("empty key", rejects_key([]))
+    enum = good[0:len(good)]
+    enum[len(enum) - 5] = 10
+    check("ENUMERATED exponent", good[len(good) - 5] == 2 and rejects_key(enum))
+    check("key byte out of range", rejects_key(good[0:len(good) - 1] + [257]))
+    # a real signature from the Go vectors, then damaged in ways the files do not cover
+    key: list[int] = []
+    for raw in fs.read_text("tests/vectors/go.tsv").split("\n"):
+        f = raw.replace("\r", "").split("\t")
+        if f[0] == "key":
+            key = unhex(f[1])
+        elif f[0] == "v15":
+            msg = unhex(f[2])
+            sig = unhex(f[3])
+            mod = parse_public_key(key).n
+            check("edge baseline", verify_pkcs1v15_message(key, f[1], msg, sig))
+            check("signature too short", not verify_pkcs1v15_message(key, f[1], msg, sig[1:len(sig)]))
+            check("signature too long", not verify_pkcs1v15_message(key, f[1], msg, [0] + sig))
+            check("signature = n", not verify_pkcs1v15_message(key, f[1], msg, mod))
+            check("signature byte out of range", not verify_pkcs1v15_message(key, f[1], msg, sig[0:len(sig) - 1] + [sig[len(sig) - 1] + 256]))
+            check("digest of wrong length", not verify_pkcs1v15(key, f[1], [1] * 20, sig))
+            check("negative salt length", not verify_pss(key, "sha256", [1] * 32, sig, -1))
+            check("bad key returns False", not verify_pkcs1v15_message([0x30, 0], f[1], msg, sig))
+            break
+    # s + n has the same residue and must still be rejected (range check)
+    found = False
+    key = []
+    for raw in fs.read_text("tests/vectors/go.tsv").split("\n"):
+        f = raw.replace("\r", "").split("\t")
+        if f[0] == "key":
+            key = unhex(f[1])
+        elif f[0] == "v15":
+            mod = parse_public_key(key).n
+            bigger = add_bytes(unhex(f[3]), mod)
+            if len(bigger) > 0:
+                check("s + n rejected " + f[5], not verify_pkcs1v15_message(key, f[1], unhex(f[2]), bigger))
+                found = True
+    check("an s + n case was tried", found)
+    raised = False
+    try:
+        verify_pkcs1v15(good, "sha1", [1] * 20, [1] * 256)
+    except ValueError:
+        raised = True
+    check("sha1 raises", raised)
+
+def main() -> int:
+    run_file("tests/vectors/nist.tsv")
+    run_file("tests/vectors/wycheproof.tsv")
+    run_file("tests/vectors/go.tsv")
+    edge_cases()
+    print("passed " + str(PASSED[0]) + " failed " + str(FAILED[0]))
+    if FAILED[0] > 0:
+        return 1
+    return 0
+
+sys.exit(main())
