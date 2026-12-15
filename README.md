@@ -6,10 +6,10 @@ RSA signature **verification** for Tigr: PKCS#1 v1.5 and PSS with SHA-256, SHA-3
 
 ## Install
 
-Not released yet. Use it from a checkout with `--path`, next to `tigr-asn1` and `tigr-sha256`:
+Not released yet. Use it from a checkout with `--path`, next to `tigr_asn1` and `tigr_sha256`:
 
 ```sh
-daomai build app.tg --path ../tigr_rsa --path ../tigr-asn1 --path ../tigr-sha256 --release -o app.exe
+daomai build app.tg --path ../tigr_rsa --path ../tigr_asn1 --path ../tigr_sha256 --release -o app.exe
 ```
 
 ## Quick start

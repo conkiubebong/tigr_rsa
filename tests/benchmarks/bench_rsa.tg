@@ -1,6 +1,6 @@
 # Time of one RSA verification per modulus size, with keys and signatures from
 # tests/vectors/wycheproof.tsv (first valid PKCS#1 v1.5 case of each size). Run from the repository root:
-#   daomai build tests/benchmarks/bench_rsa.tg --path . --path ../tigr-asn1 --path ../tigr-sha256 --release -o bench.exe
+#   daomai build tests/benchmarks/bench_rsa.tg --path . --path ../tigr_asn1 --path ../tigr_sha256 --release -o bench.exe
 import fs
 import time
 from rsa import verify_pkcs1v15_message, parse_public_key
