@@ -1,6 +1,10 @@
 {
   "name": "tigr_rsa",
   "description": "RSA signature verification (PKCS#1 v1.5 and PSS, 2048-4096 bit) for Tigr. Not audited.",
+  "summary": "RSA signature verification only: PKCS#1 v1.5 and PSS with SHA-256/384/512, moduli 2048-4096 bits; unaudited and not yet released.",
+  "domain": "crypto",
+  "use_when": "Use it to verify RSA signatures; it cannot sign, encrypt or hold private keys.",
+  "keywords": ["rsa", "pkcs1", "pss", "signature", "verify", "sha-256", "bignum", "public key"],
   "latest": "v0.1.0",
   "versions": {
     "v0.1.0": {
