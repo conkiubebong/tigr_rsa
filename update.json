@@ -1,8 +1,18 @@
 {
   "name": "tigr_rsa",
   "description": "RSA signature verification (PKCS#1 v1.5 and PSS, 2048-4096 bit) for Tigr. Not audited.",
-  "latest": "",
-  "versions": {},
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_rsa/releases/download/v0.1.0/tigr_rsa-v0.1.0.zip",
+      "sha256": "299cce26eb2cd6cb1974d8ab851d69025586bfd0b99bbb387edc1060e5e2507f",
+      "date": "2026-12-15",
+      "dependencies": {
+        "tigr_asn1": "v0.2.0",
+        "tigr_sha256": "v0.4.0"
+      }
+    }
+  },
   "imports": [
     "rsa"
   ],
